@@ -24,6 +24,7 @@ Outputs (in --output-dir):
     - dti_sex_perslice_summary.csv: per metric x ROI, mean Cohen's d and number/% of FDR-significant slices
     - dti_sex_perslice_<metric>.png: per ROI, (top) mean +- SD per slice for F and M and (bottom) adjusted
       sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded
+    - dti_sex_results.md: paper-like Results section (also printed to the terminal)
 
 Usage:
     conda activate stats
@@ -52,6 +53,8 @@ METRIC_UNITS = {'FA': '', 'MD': ' [×10⁻³ mm²/s]', 'RD': ' [×10⁻³ mm²/s
 METRIC_PLOT_SCALE = {'FA': 1, 'MD': 1000, 'RD': 1000, 'AD': 1000}
 LABELS = ['white matter', 'gray matter', 'dorsal columns', 'lateral funiculi', 'ventral funiculi', '4,5', '12,13']
 LABEL_NAMES = {'4,5': 'lateral corticospinal tracts (4,5)', '12,13': 'spinal lemniscus (12,13)'}
+# Names used in the Results text (no atlas label IDs, to avoid nested parentheses)
+TEXT_NAMES = {'4,5': 'lateral corticospinal tracts', '12,13': 'spinal lemniscus'}
 SEX_COLORS = {'F': '#d62728', 'M': '#1f77b4'}
 EFFECT_COLOR = '#2ca02c'
 SLICE_COL = 'Slice (I->S)'
@@ -160,6 +163,96 @@ def summarize(df_stats):
     return summary
 
 
+def format_levels(levels):
+    """[2, 3, 5] -> 'C2–C3 and C5'."""
+    levels = sorted(set(int(lvl) for lvl in levels))
+    runs, start = [], levels[0]
+    for prev, cur in zip(levels, levels[1:] + [None]):
+        if cur != prev + 1:
+            runs.append(f'C{start}' if start == prev else f'C{start}–C{prev}')
+            start = cur
+    return runs[0] if len(runs) == 1 else ', '.join(runs[:-1]) + ' and ' + runs[-1]
+
+
+def format_list(items):
+    return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
+
+
+def format_signed(x):
+    """Signed number with a typographic minus, e.g. -2.7 -> '−2.7', 2.7 -> '+2.7'."""
+    return f'{x:+.1f}'.replace('-', '−')
+
+
+def format_range(values):
+    """Range ordered from the smallest to the largest magnitude, e.g. '−2.7 to −6.5'."""
+    lo, hi = sorted([values.min(), values.max()], key=abs)
+    return f'{format_signed(lo)} to {format_signed(hi)}'
+
+
+def format_p(p):
+    return 'p < 0.001' if p < 0.001 else f'p = {p:.3f}'
+
+
+def describe_metric(df_m, metric):
+    """One short paragraph per metric: ROIs with significant (adjusted, FDR) sex differences by direction."""
+    entries = {'higher': [], 'lower': []}
+    not_sig = []
+    for label in LABELS:
+        sub = df_m[df_m['label'] == label]
+        sig = sub[sub['adj_p_fdr'] < 0.05]
+        if sig.empty:
+            not_sig.append(TEXT_NAMES.get(label, label))
+            continue
+        for direction, part in [('higher', sig[sig['adj_sex_effect'] > 0]), ('lower', sig[sig['adj_sex_effect'] < 0])]:
+            if not part.empty:
+                pct = 100 * len(part) / len(sub)
+                entries[direction].append((pct, f'{TEXT_NAMES.get(label, label)} '
+                                                f'({pct:.0f}%, {format_range(part["adj_sex_effect_percent"])}%)'))
+
+    sentences = []
+    for direction in ['higher', 'lower']:
+        if entries[direction]:
+            # ROIs with the most significant slices first
+            items = [text for _, text in sorted(entries[direction], key=lambda e: -e[0])]
+            sentences.append(f'{"Higher" if direction == "higher" else "Lower"} in males in the {format_list(items)}.')
+    if not_sig:
+        sentences.append(f'No difference in the {format_list(not_sig)}.')
+    return f'**{metric}.** ' + ' '.join(sentences)
+
+
+def write_results_text(df_stats, demo, levels, out_dir):
+    """Short paper-style Results section, printed and saved as Markdown."""
+    n_f, n_m = (demo['sex'] == 'F').sum(), (demo['sex'] == 'M').sum()
+    age = demo.groupby('sex')['age'].agg(['mean', 'std'])
+    p_age = stats.mannwhitneyu(demo.loc[demo.sex == 'M', 'age'], demo.loc[demo.sex == 'F', 'age']).pvalue
+    peak = df_stats.loc[df_stats['cohens_d'].abs().idxmax()]
+    n_sig = df_stats.groupby('metric', observed=True)[['adj_p_fdr', 'mannwhitney_p_fdr']].agg(lambda p: (p < 0.05).sum())
+
+    paragraphs = [
+        f'We included {n_f + n_m} healthy adults from {demo["site"].nunique()} sites ({n_f} females, '
+        f'{age.loc["F", "mean"]:.1f} ± {age.loc["F", "std"]:.1f} years; {n_m} males, {age.loc["M", "mean"]:.1f} ± '
+        f'{age.loc["M", "std"]:.1f} years; age difference {format_p(p_age)}). For each ROI, we report the percentage '
+        f'of {format_levels(levels)} slices with a significant sex effect (FDR p < 0.05, adjusted for age and site) '
+        f'and the range of the adjusted male − female difference (% of the female mean).'
+    ]
+    paragraphs += [describe_metric(df_stats[df_stats['metric'] == m], m) for m in METRICS]
+    d_text = f'{abs(peak["cohens_d"]):.2f}'
+    paragraphs.append(
+        f'Effect sizes were mostly small to medium (peak |Cohen\'s d| = {d_text}, {peak["metric"]} in the '
+        f'{TEXT_NAMES.get(peak["label"], peak["label"])}). Without adjustment for age and site (Mann–Whitney U), '
+        'fewer slices were significant (' +
+        ', '.join(f'{m} {n_sig.loc[m, "adj_p_fdr"]} vs {n_sig.loc[m, "mannwhitney_p_fdr"]}' for m in METRICS) +
+        ' slices across ROIs, adjusted vs unadjusted).'
+    )
+
+    text = '## Results\n\n' + '\n\n'.join(paragraphs) + '\n'
+    print(text)
+    fname = os.path.join(out_dir, 'dti_sex_results.md')
+    with open(fname, 'w') as f:
+        f.write(text)
+    print(f'Saved {fname}')
+
+
 def level_bounds(df_stats):
     """(level, first slice, last slice) for the vertebral levels present."""
     g = df_stats.groupby('level')['slice']
@@ -256,6 +349,9 @@ def main():
 
     for metric in METRICS:
         plot_metric(df_stats, metric, args.output_dir)
+    print()
+
+    write_results_text(df_stats, demo, args.levels, args.output_dir)
 
 
 if __name__ == '__main__':
