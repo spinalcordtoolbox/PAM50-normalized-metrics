@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""
+Compare per-slice DTI metrics (FA, MD, RD, AD) between females and males for individual ROIs of the DTI normative
+database (spine-generic multi-subject, PAM50 space), within C2-C5.
+
+Context: https://github.com/spinalcordtoolbox/PAM50-normalized-metrics/issues/79
+
+Input:
+    - per-subject DTI CSVs interpolated to PAM50 space (spinal_cord_dwi/spine-generic_multi-subject/
+      sub-<id>_dwi_<metric>_interpolated_to_PAM50.csv); each PAM50 slice belongs to exactly one vertebral level,
+      so C2-C5 corresponds to the same set of PAM50 slices in every subject
+    - participants.tsv with sex, age and institution (site)
+
+Analysis, for each metric x ROI x PAM50 slice within the selected vertebral levels:
+    - descriptives per sex (n, mean, SD), M - F difference (absolute and % of F mean) and Cohen's d
+    - Mann-Whitney U test (unadjusted)
+    - OLS: value ~ sex + age + C(site) -> sex effect (M - F) adjusted for age and site, with 95% CI and p-value.
+      Site is included because subjects were scanned at 43 sites (~5 subjects each) with different sex ratios;
+      site is modelled as a fixed effect (fast enough to fit for every slice)
+    - Benjamini-Hochberg FDR correction within each metric x ROI (across slices), separately for both tests
+
+Outputs (in --output-dir):
+    - dti_sex_perslice_stats.csv: one row per metric x ROI x slice
+    - dti_sex_perslice_summary.csv: per metric x ROI, mean Cohen's d and number/% of FDR-significant slices
+    - dti_sex_perslice_<metric>.png: per ROI, (top) mean +- SD per slice for F and M and (bottom) adjusted
+      sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded
+
+Usage:
+    conda activate stats
+    python code/compare_dti_sex.py \\
+        --dti-dir spinal_cord_dwi/spine-generic_multi-subject \\
+        --participants spinal_cord/spine-generic_multi-subject/participants.tsv \\
+        --output-dir stats_dti_sex
+"""
+
+import argparse
+import glob
+import os
+import re
+
+import matplotlib.pyplot as plt
+from matplotlib.patches import Patch
+import numpy as np
+import pandas as pd
+import statsmodels.formula.api as smf
+from scipy import stats
+from statsmodels.stats.multitest import multipletests
+
+METRICS = ['FA', 'MD', 'RD', 'AD']
+METRIC_UNITS = {'FA': '', 'MD': ' [×10⁻³ mm²/s]', 'RD': ' [×10⁻³ mm²/s]', 'AD': ' [×10⁻³ mm²/s]'}
+# Figure-only scaling (CSVs keep the original mm²/s values)
+METRIC_PLOT_SCALE = {'FA': 1, 'MD': 1000, 'RD': 1000, 'AD': 1000}
+LABELS = ['white matter', 'gray matter', 'dorsal columns', 'lateral funiculi', 'ventral funiculi', '4,5', '12,13']
+LABEL_NAMES = {'4,5': 'lateral corticospinal tracts (4,5)', '12,13': 'spinal lemniscus (12,13)'}
+SEX_COLORS = {'F': '#d62728', 'M': '#1f77b4'}
+EFFECT_COLOR = '#2ca02c'
+SLICE_COL = 'Slice (I->S)'
+VALUE_COL = 'WA()'
+FNAME_RE = re.compile(r'(sub-[^_]+)_dwi_([A-Z]+)_interpolated_to_PAM50\.csv$')
+SEX_TERM = 'C(sex, Treatment("F"))[T.M]'
+
+
+def get_parser():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--dti-dir', default='spinal_cord_dwi/spine-generic_multi-subject',
+                        help='Directory with sub-<id>_dwi_<metric>_interpolated_to_PAM50.csv files. '
+                             'Default: %(default)s')
+    parser.add_argument('--participants', default='spinal_cord/spine-generic_multi-subject/participants.tsv',
+                        help='participants.tsv with participant_id, sex, age and institution columns. '
+                             'Default: %(default)s')
+    parser.add_argument('--output-dir', default='stats_dti_sex',
+                        help='Output directory for CSVs and figures. Default: %(default)s')
+    parser.add_argument('--levels', nargs='+', type=int, default=[2, 3, 4, 5],
+                        help='Vertebral levels to include. Default: %(default)s (C2-C5)')
+    parser.add_argument('--min-subjects', type=int, default=20,
+                        help='Minimum number of subjects per sex required to test a slice. Default: %(default)s')
+    return parser
+
+
+def load_dti(dti_dir, levels):
+    """Load per-subject DTI CSVs (selected vertebral levels only) into one long DataFrame."""
+    frames = []
+    for fname in sorted(glob.glob(os.path.join(dti_dir, 'sub-*_dwi_*_interpolated_to_PAM50.csv'))):
+        match = FNAME_RE.search(os.path.basename(fname))
+        if match is None or match.group(2) not in METRICS:
+            continue
+        df = pd.read_csv(fname, usecols=[SLICE_COL, 'VertLevel', 'Label', VALUE_COL])
+        df = df[df['VertLevel'].isin(levels)]
+        df['participant_id'], df['metric'] = match.group(1), match.group(2)
+        frames.append(df)
+    if not frames:
+        raise FileNotFoundError(f'No DTI CSVs found in {dti_dir}')
+    df = pd.concat(frames, ignore_index=True).rename(columns={SLICE_COL: 'slice', VALUE_COL: 'value'})
+    return df.dropna(subset=['value'])
+
+
+def load_participants(fname):
+    df = pd.read_csv(fname, sep='\t')
+    df = df[['participant_id', 'sex', 'age', 'institution']].rename(columns={'institution': 'site'})
+    return df[df['sex'].isin(['M', 'F'])].dropna(subset=['age'])
+
+
+def cohens_d(x_m, x_f):
+    """Cohen's d (M - F) with pooled SD."""
+    n_m, n_f = len(x_m), len(x_f)
+    pooled = np.sqrt(((n_m - 1) * np.var(x_m, ddof=1) + (n_f - 1) * np.var(x_f, ddof=1)) / (n_m + n_f - 2))
+    return (np.mean(x_m) - np.mean(x_f)) / pooled
+
+
+def fit_adjusted(sub):
+    """OLS value ~ sex + age + C(site); returns the M - F sex effect with 95% CI and p-value."""
+    result = smf.ols('value ~ C(sex, Treatment("F")) + age + C(site)', data=sub).fit()
+    ci_low, ci_high = result.conf_int().loc[SEX_TERM]
+    return {'adj_sex_effect': result.params[SEX_TERM], 'adj_ci_low': ci_low, 'adj_ci_high': ci_high,
+            'adj_p': result.pvalues[SEX_TERM]}
+
+
+def compute_perslice_stats(df, min_subjects):
+    rows = []
+    for (metric, label, sl), sub in df.groupby(['metric', 'Label', 'slice'], sort=False):
+        x_f = sub.loc[sub['sex'] == 'F', 'value'].to_numpy()
+        x_m = sub.loc[sub['sex'] == 'M', 'value'].to_numpy()
+        if min(len(x_f), len(x_m)) < min_subjects:
+            continue
+        mean_f = x_f.mean()
+        row = {'metric': metric, 'label': label, 'slice': int(sl), 'level': int(sub['VertLevel'].iloc[0]),
+               'n_F': len(x_f), 'n_M': len(x_m),
+               'mean_F': mean_f, 'sd_F': x_f.std(ddof=1), 'mean_M': x_m.mean(), 'sd_M': x_m.std(ddof=1),
+               'diff_M_minus_F': x_m.mean() - mean_f,
+               'diff_percent': 100 * (x_m.mean() - mean_f) / mean_f,
+               'cohens_d': cohens_d(x_m, x_f),
+               'mannwhitney_p': stats.mannwhitneyu(x_m, x_f, alternative='two-sided').pvalue}
+        row.update(fit_adjusted(sub))
+        for key in ['adj_sex_effect', 'adj_ci_low', 'adj_ci_high']:
+            row[key + '_percent'] = 100 * row[key] / mean_f
+        rows.append(row)
+    df_stats = pd.DataFrame(rows)
+
+    # FDR within each metric x ROI, across slices
+    for col in ['mannwhitney_p', 'adj_p']:
+        df_stats[col + '_fdr'] = df_stats.groupby(['metric', 'label'])[col].transform(
+            lambda p: multipletests(p, method='fdr_bh')[1])
+    df_stats['label'] = pd.Categorical(df_stats['label'], LABELS, ordered=True)
+    df_stats['metric'] = pd.Categorical(df_stats['metric'], METRICS, ordered=True)
+    return df_stats.sort_values(['metric', 'label', 'slice'], ascending=[True, True, False]).reset_index(drop=True)
+
+
+def summarize(df_stats):
+    """Per metric x ROI: mean effect sizes and number of FDR-significant slices (adjusted model)."""
+    g = df_stats.groupby(['metric', 'label'], observed=True)
+    summary = pd.DataFrame({
+        'n_slices': g.size(),
+        'mean_cohens_d': g['cohens_d'].mean(),
+        'mean_diff_percent': g['diff_percent'].mean(),
+        'mean_adj_sex_effect_percent': g['adj_sex_effect_percent'].mean(),
+        'n_sig_slices_adj': g['adj_p_fdr'].apply(lambda p: (p < 0.05).sum()),
+        'n_sig_slices_mannwhitney': g['mannwhitney_p_fdr'].apply(lambda p: (p < 0.05).sum()),
+    }).reset_index()
+    summary['percent_sig_slices_adj'] = 100 * summary['n_sig_slices_adj'] / summary['n_slices']
+    return summary
+
+
+def level_bounds(df_stats):
+    """(level, first slice, last slice) for the vertebral levels present."""
+    g = df_stats.groupby('level')['slice']
+    return [(int(level), int(s.min()), int(s.max())) for level, s in g]
+
+
+def shade_significant(ax, slices, significant):
+    """Shade contiguous runs of significant slices."""
+    for sl, sig in zip(slices, significant):
+        if sig:
+            ax.axvspan(sl - 0.5, sl + 0.5, color='gold', alpha=0.3, lw=0)
+
+
+def plot_metric(df_stats, metric, out_dir):
+    df_m = df_stats[df_stats['metric'] == metric]
+    bounds = level_bounds(df_m)
+    fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True,
+                             gridspec_kw={'height_ratios': [2, 1]})
+    for col, label in enumerate(LABELS):
+        sub = df_m[df_m['label'] == label].sort_values('slice')
+        ax_top, ax_bot = axes[0, col], axes[1, col]
+        sig = (sub['adj_p_fdr'] < 0.05).to_numpy()
+
+        for sex, color in SEX_COLORS.items():
+            scale = METRIC_PLOT_SCALE[metric]
+            mean, sd = sub[f'mean_{sex}'] * scale, sub[f'sd_{sex}'] * scale
+            ax_top.plot(sub['slice'], mean, color=color, lw=1.2, label=f'{sex} (n≈{int(sub[f"n_{sex}"].median())})')
+            ax_top.fill_between(sub['slice'], mean - sd, mean + sd, color=color, alpha=0.15, lw=0)
+        ax_bot.plot(sub['slice'], sub['adj_sex_effect_percent'], color=EFFECT_COLOR, lw=1.2)
+        ax_bot.fill_between(sub['slice'], sub['adj_ci_low_percent'], sub['adj_ci_high_percent'],
+                            color=EFFECT_COLOR, alpha=0.25, lw=0)
+        ax_bot.axhline(0, color='black', lw=0.6)
+
+        for ax in (ax_top, ax_bot):
+            shade_significant(ax, sub['slice'], sig)
+            for level, start, end in bounds:
+                ax.axvline(start - 0.5, color='grey', lw=0.5, ls='--')
+        for level, start, end in bounds:
+            ax_top.text((start + end) / 2, 1.01, f'C{level}', transform=ax_top.get_xaxis_transform(),
+                        ha='center', va='bottom', fontsize=8, color='grey')
+
+        ax_top.set_title(LABEL_NAMES.get(label, label), fontsize=9, pad=14)
+        ax_bot.set_xlabel('PAM50 slice')
+        if col == 0:
+            ax_top.set_ylabel(f'{metric}{METRIC_UNITS[metric]}\nmean ± SD')
+            ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI')
+            handles, _ = ax_top.get_legend_handles_labels()
+            handles.append(Patch(facecolor='gold', alpha=0.3, label='M vs F, FDR p < 0.05\n(adjusted for age, site)'))
+            ax_top.legend(handles=handles, fontsize=7, loc='best')
+        ax_top.tick_params(labelsize=7)
+        ax_bot.tick_params(labelsize=7)
+    axes[0, 0].invert_xaxis()  # superior (C2) on the left; shared x-axis
+    fig.suptitle(f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site; '
+                 f'shaded slices = FDR p < 0.05', fontsize=10)
+    fig.tight_layout()
+    fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}.png')
+    fig.savefig(fname, dpi=200, bbox_inches='tight')
+    plt.close(fig)
+    print(f'Saved {fname}')
+
+
+def main():
+    args = get_parser().parse_args()
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    df = load_dti(args.dti_dir, args.levels)
+    participants = load_participants(args.participants)
+    missing = sorted(set(df['participant_id']) - set(participants['participant_id']))
+    if missing:
+        print(f'WARNING: {len(missing)} subjects without sex/age in participants.tsv are excluded: {missing}')
+    df = df.merge(participants, on='participant_id', how='inner')
+
+    demo = participants[participants['participant_id'].isin(df['participant_id'])]
+    print(f'Vertebral levels: {", ".join(f"C{lvl}" for lvl in args.levels)}; '
+          f'PAM50 slices: {df["slice"].min()}-{df["slice"].max()}')
+    print('Demographics:')
+    print(demo.groupby('sex')['age'].describe().round(1).to_string())
+    print(f'Sites: {demo["site"].nunique()}; age M vs F Mann-Whitney p = '
+          f'{stats.mannwhitneyu(demo.loc[demo.sex == "M", "age"], demo.loc[demo.sex == "F", "age"]).pvalue:.3f}\n')
+
+    df_stats = compute_perslice_stats(df, args.min_subjects)
+    fname = os.path.join(args.output_dir, 'dti_sex_perslice_stats.csv')
+    df_stats.to_csv(fname, index=False)
+    print(f'Saved {fname}')
+
+    summary = summarize(df_stats)
+    fname = os.path.join(args.output_dir, 'dti_sex_perslice_summary.csv')
+    summary.to_csv(fname, index=False)
+    print(f'Saved {fname}\n')
+    print('Sex differences (M − F) per ROI; significant slices = FDR p < 0.05 (within metric x ROI):')
+    with pd.option_context('display.width', 200):
+        print(summary.round(2).to_string(index=False))
+    print()
+
+    for metric in METRICS:
+        plot_metric(df_stats, metric, args.output_dir)
+
+
+if __name__ == '__main__':
+    main()
