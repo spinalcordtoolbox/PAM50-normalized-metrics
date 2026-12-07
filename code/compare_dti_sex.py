@@ -59,8 +59,7 @@ METRIC_UNITS = {'FA': '', 'MD': ' [×10⁻³ mm²/s]', 'RD': ' [×10⁻³ mm²/s
 # Figure-only scaling (CSVs keep the original mm²/s values)
 METRIC_PLOT_SCALE = {'FA': 1, 'MD': 1000, 'RD': 1000, 'AD': 1000}
 LABELS = ['white matter', 'gray matter', 'dorsal columns', 'lateral funiculi', 'ventral funiculi', '4,5', '12,13']
-LABEL_NAMES = {'4,5': 'lateral corticospinal tracts (4,5)', '12,13': 'spinal lemniscus (12,13)'}
-# Names used in the Results text (no atlas label IDs, to avoid nested parentheses)
+# Readable ROI names (without atlas label IDs) used in figure titles and the Results text
 TEXT_NAMES = {'4,5': 'lateral corticospinal tracts', '12,13': 'spinal lemniscus'}
 SEX_COLORS = {'F': '#d62728', 'M': '#1f77b4'}
 EFFECT_COLOR = '#2ca02c'
@@ -397,7 +396,7 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
             ax_top.text((start + end) / 2, 1.01, f'C{level}', transform=ax_top.get_xaxis_transform(),
                         ha='center', va='bottom', fontsize=8, color='grey')
 
-        ax_top.set_title(LABEL_NAMES.get(label, label), fontsize=9, pad=14)
+        ax_top.set_title(TEXT_NAMES.get(label, label), fontsize=9, pad=14)
         ax_bot.set_xlabel('PAM50 slice')
         if col == 0:
             ax_top.set_ylabel(f'{metric}{METRIC_UNITS[metric]}\nmean ± SD')
