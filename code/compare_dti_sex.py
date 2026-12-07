@@ -30,7 +30,8 @@ Outputs (in --output-dir):
     - dti_sex_perslice_<metric>.png: per ROI, (top) mean +- SD per slice for F and M and (bottom) adjusted
       sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded. With --csa-dir, the
       CSA-adjusted sex effect is overlaid and its FDR-significant slices are marked with dots
-    - dti_sex_perslice_<metric>_no_effect_panel.png (with --no-effect-panel-figures): top row only
+    - dti_sex_perslice_<metric>_no_effect_panel.png (with --no-effect-panel-figures): top row only; with --csa-dir,
+      the shaded slices are those with a significant sex effect adjusted for age, site and CSA
     - dti_sex_results.md: paper-like Results section (also printed to the terminal)
 
 Usage:
@@ -97,7 +98,8 @@ def get_parser():
                              'default, figures have no title; the legends explain the shading, lines and dots.')
     parser.add_argument('--no-effect-panel-figures', action='store_true',
                         help='Also save the figures without the bottom (sex effect) panel, i.e. only mean ± SD per '
-                             'sex with significant slices shaded, as dti_sex_perslice_<metric>_no_effect_panel.png.')
+                             'sex with significant slices shaded, as dti_sex_perslice_<metric>_no_effect_panel.png. '
+                             'With --csa-dir, the shading shows the sex effect adjusted for age, site and CSA.')
     parser.add_argument('--min-subjects', type=int, default=20,
                         help='Minimum number of subjects per sex required to test a slice. Default: %(default)s')
     return parser
@@ -374,6 +376,11 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
     significant slices shaded) is plotted and saved as dti_sex_perslice_<metric>_no_effect_panel.png."""
     df_m = df_stats[df_stats['metric'] == metric]
     bounds = level_bounds(df_m)
+    # Shaded slices: sex effect adjusted for age and site; in the figure without the effect panel, also adjusted for
+    # CSA when available (in the full figure, the CSA-adjusted significance is shown as dots in the bottom panel)
+    shade_csa = not show_effect and 'csa_adj_p_fdr' in df_m
+    sig_col = 'csa_adj_p_fdr' if shade_csa else 'adj_p_fdr'
+    adjusted_for = 'age, site, CSA' if shade_csa else 'age, site'
     if show_effect:
         fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True, sharey='row',
                                  gridspec_kw={'height_ratios': [2, 1]})
@@ -384,7 +391,7 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
         sub = df_m[df_m['label'] == label].sort_values('slice')
         ax_top = axes[0, col]
         ax_bot = axes[1, col] if show_effect else None
-        sig = (sub['adj_p_fdr'] < 0.05).to_numpy()
+        sig = (sub[sig_col] < 0.05).to_numpy()
 
         for sex, color in SEX_COLORS.items():
             scale = METRIC_PLOT_SCALE[metric]
@@ -420,7 +427,7 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
             if show_effect:
                 ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI', fontsize=FONT_SIZES['axis_label'])
             handles, _ = ax_top.get_legend_handles_labels()
-            handles.append(Patch(facecolor='gold', alpha=0.3, label='M vs F, FDR p < 0.05\n(adjusted for age, site)'))
+            handles.append(Patch(facecolor='gold', alpha=0.3, label=f'M vs F, FDR p < 0.05\n(adjusted for {adjusted_for})'))
             ax_top.legend(handles=handles, fontsize=FONT_SIZES['legend'], loc='best')
             if has_csa:
                 ax_bot.legend(handles=[
@@ -440,7 +447,7 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
             title += ' and additionally for cord CSA (purple; dots = FDR p < 0.05)'
     else:
         title = (f'{metric}: females vs males per PAM50 slice (mean ± SD); shaded slices = sex effect adjusted for '
-                 f'age and site, FDR p < 0.05')
+                 f'{"age, site and cord CSA" if shade_csa else "age and site"}, FDR p < 0.05')
     if show_title:
         fig.suptitle(title, fontsize=FONT_SIZES['suptitle'])
     fig.tight_layout()
