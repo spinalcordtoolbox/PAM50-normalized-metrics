@@ -350,10 +350,21 @@ def shade_significant(ax, slices, significant):
             ax.axvspan(sl - 0.5, sl + 0.5, color='gold', alpha=0.3, lw=0)
 
 
-def plot_metric(df_stats, metric, out_dir):
+def effect_ylim(df_stats, pad=0.05):
+    """Common y-limits for the bottom-row panels (sex effect, % of F mean) of all figures, covering the 95% CIs of
+    all models."""
+    cols = [c for c in df_stats.columns if c.endswith('_ci_low_percent') or c.endswith('_ci_high_percent')]
+    low, high = df_stats[cols].min().min(), df_stats[cols].max().max()
+    margin = pad * (high - low)
+    return low - margin, high + margin
+
+
+def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
+    """Per-slice figure for one metric. The y-axis is shared across ROIs within each row; the bottom row uses
+    ylim_effect (common across metrics) if given."""
     df_m = df_stats[df_stats['metric'] == metric]
     bounds = level_bounds(df_m)
-    fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True,
+    fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True, sharey='row',
                              gridspec_kw={'height_ratios': [2, 1]})
     for col, label in enumerate(LABELS):
         sub = df_m[df_m['label'] == label].sort_values('slice')
@@ -399,8 +410,10 @@ def plot_metric(df_stats, metric, out_dir):
                     plt.Line2D([], [], color=EFFECT_COLOR, label='adjusted for age, site'),
                     plt.Line2D([], [], color=CSA_EFFECT_COLOR, marker='o', markersize=2,
                                label='+ CSA (dots: FDR p < 0.05)')], fontsize=6, loc='best')
-        ax_top.tick_params(labelsize=7)
-        ax_bot.tick_params(labelsize=7)
+        ax_top.tick_params(labelsize=7, labelleft=col == 0)
+        ax_bot.tick_params(labelsize=7, labelleft=col == 0)
+    if ylim_effect is not None:
+        axes[1, 0].set_ylim(ylim_effect)  # shared across the row
     axes[0, 0].invert_xaxis()  # superior (C2) on the left; shared x-axis
     title = (f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site (green; '
              f'shaded slices = FDR p < 0.05)')
@@ -462,7 +475,7 @@ def main():
     print()
 
     for metric in METRICS:
-        plot_metric(df_stats, metric, args.output_dir)
+        plot_metric(df_stats, metric, args.output_dir, ylim_effect=effect_ylim(df_stats))
     print()
 
     write_results_text(df_stats, demo, args.levels, args.output_dir, csa_subject)
