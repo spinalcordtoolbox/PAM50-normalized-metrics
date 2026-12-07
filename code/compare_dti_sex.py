@@ -32,7 +32,9 @@ Outputs (in --output-dir):
       CSA-adjusted sex effect is overlaid and its FDR-significant slices are marked with dots
     - dti_sex_perslice_<metric>_no_effect_panel.png (with --no-effect-panel-figures): top row only; with --csa-dir,
       the shaded slices are those with a significant sex effect adjusted for age, site and CSA
-    - dti_sex_results.md: paper-like Results section (also printed to the terminal)
+    - dti_sex_subjects.csv: included subjects (sex, age, site and, with --csa-dir, mean CSA)
+    - via write_dti_sex_report.py (called automatically): dti_sex_results.md (Methods, Results and detailed results,
+      also printed to the terminal) and dti_sex_perslice_{stats,summary}_columns.md (description of the CSV columns)
 
 Usage:
     conda activate stats
@@ -227,127 +229,6 @@ def summarize(df_stats):
     return summary
 
 
-def format_levels(levels):
-    """[2, 3, 5] -> 'C2–C3 and C5'."""
-    levels = sorted(set(int(lvl) for lvl in levels))
-    runs, start = [], levels[0]
-    for prev, cur in zip(levels, levels[1:] + [None]):
-        if cur != prev + 1:
-            runs.append(f'C{start}' if start == prev else f'C{start}–C{prev}')
-            start = cur
-    return runs[0] if len(runs) == 1 else ', '.join(runs[:-1]) + ' and ' + runs[-1]
-
-
-def format_list(items):
-    return items[0] if len(items) == 1 else ', '.join(items[:-1]) + ' and ' + items[-1]
-
-
-def format_signed(x):
-    """Signed number with a typographic minus, e.g. -2.7 -> '−2.7', 2.7 -> '+2.7'."""
-    return f'{x:+.1f}'.replace('-', '−')
-
-
-def format_range(values):
-    """Range ordered from the smallest to the largest magnitude, e.g. '−2.7 to −6.5'."""
-    lo, hi = sorted([values.min(), values.max()], key=abs)
-    return f'{format_signed(lo)} to {format_signed(hi)}'
-
-
-def format_p(p):
-    return 'p < 0.001' if p < 0.001 else f'p = {p:.3f}'
-
-
-def describe_metric(df_m, metric):
-    """One short paragraph per metric: ROIs with significant (adjusted, FDR) sex differences by direction."""
-    entries = {'higher': [], 'lower': []}
-    not_sig = []
-    for label in LABELS:
-        sub = df_m[df_m['label'] == label]
-        sig = sub[sub['adj_p_fdr'] < 0.05]
-        if sig.empty:
-            not_sig.append(TEXT_NAMES.get(label, label))
-            continue
-        for direction, part in [('higher', sig[sig['adj_sex_effect'] > 0]), ('lower', sig[sig['adj_sex_effect'] < 0])]:
-            if not part.empty:
-                pct = 100 * len(part) / len(sub)
-                entries[direction].append((pct, f'{TEXT_NAMES.get(label, label)} '
-                                                f'({pct:.0f}%, {format_range(part["adj_sex_effect_percent"])}%)'))
-
-    sentences = []
-    for direction in ['higher', 'lower']:
-        if entries[direction]:
-            # ROIs with the most significant slices first
-            items = [text for _, text in sorted(entries[direction], key=lambda e: -e[0])]
-            sentences.append(f'{"Higher" if direction == "higher" else "Lower"} in males in the {format_list(items)}.')
-    if not_sig:
-        sentences.append(f'No difference in the {format_list(not_sig)}.')
-    return f'**{metric}.** ' + ' '.join(sentences)
-
-
-def describe_csa_adjustment(df_stats, csa_subject):
-    """Short paragraph: cord CSA by sex and how the sex effect changes after adjusting for CSA."""
-    c = csa_subject.groupby('sex')['csa'].agg(['mean', 'std'])
-    p_csa = stats.mannwhitneyu(csa_subject.loc[csa_subject.sex == 'M', 'csa'],
-                               csa_subject.loc[csa_subject.sex == 'F', 'csa']).pvalue
-    diff = 100 * (c.loc['M', 'mean'] - c.loc['F', 'mean']) / c.loc['F', 'mean']
-    sentences = [
-        f'Cord CSA (mean across the analyzed slices) was larger in males ({c.loc["M", "mean"]:.1f} ± '
-        f'{c.loc["M", "std"]:.1f} vs {c.loc["F", "mean"]:.1f} ± {c.loc["F", "std"]:.1f} mm²; '
-        f'{format_signed(diff)}%, {format_p(p_csa)}). After additionally adjusting for the CSA of each slice, the '
-        f'percentage of significant slices (and mean adjusted male − female difference) changed as follows:'
-    ]
-    lines = []
-    for metric in METRICS:
-        df_m = df_stats[df_stats['metric'] == metric]
-        items = []
-        for label in LABELS:
-            sub = df_m[df_m['label'] == label]
-            before, after = (sub['adj_p_fdr'] < 0.05).mean() * 100, (sub['csa_adj_p_fdr'] < 0.05).mean() * 100
-            if before == 0 and after == 0:
-                continue
-            items.append(f'{TEXT_NAMES.get(label, label)} {before:.0f}% → {after:.0f}% '
-                         f'({format_signed(sub["adj_sex_effect_percent"].mean())}% → '
-                         f'{format_signed(sub["csa_adj_sex_effect_percent"].mean())}%)')
-        lines.append(f'- **{metric}:** ' + ('; '.join(items) if items else 'no significant slices in either model') + '.')
-    return ' '.join(sentences) + '\n\n' + '\n'.join(lines)
-
-
-def write_results_text(df_stats, demo, levels, out_dir, csa_subject=None):
-    """Short paper-style Results section, printed and saved as Markdown."""
-    n_f, n_m = (demo['sex'] == 'F').sum(), (demo['sex'] == 'M').sum()
-    age = demo.groupby('sex')['age'].agg(['mean', 'std'])
-    p_age = stats.mannwhitneyu(demo.loc[demo.sex == 'M', 'age'], demo.loc[demo.sex == 'F', 'age']).pvalue
-    peak = df_stats.loc[df_stats['cohens_d'].abs().idxmax()]
-    n_sig = df_stats.groupby('metric', observed=True)[['adj_p_fdr', 'mannwhitney_p_fdr']].agg(lambda p: (p < 0.05).sum())
-
-    paragraphs = [
-        f'We included {n_f + n_m} healthy adults from {demo["site"].nunique()} sites ({n_f} females, '
-        f'{age.loc["F", "mean"]:.1f} ± {age.loc["F", "std"]:.1f} years; {n_m} males, {age.loc["M", "mean"]:.1f} ± '
-        f'{age.loc["M", "std"]:.1f} years; age difference {format_p(p_age)}). For each ROI, we report the percentage '
-        f'of {format_levels(levels)} slices with a significant sex effect (FDR p < 0.05, adjusted for age and site) '
-        f'and the range of the adjusted male − female difference (% of the female mean).'
-    ]
-    paragraphs += [describe_metric(df_stats[df_stats['metric'] == m], m) for m in METRICS]
-    d_text = f'{abs(peak["cohens_d"]):.2f}'
-    paragraphs.append(
-        f'Effect sizes were mostly small to medium (peak |Cohen\'s d| = {d_text}, {peak["metric"]} in the '
-        f'{TEXT_NAMES.get(peak["label"], peak["label"])}). Without adjustment for age and site (Mann–Whitney U), '
-        'fewer slices were significant (' +
-        ', '.join(f'{m} {n_sig.loc[m, "adj_p_fdr"]} vs {n_sig.loc[m, "mannwhitney_p_fdr"]}' for m in METRICS) +
-        ' slices across ROIs, adjusted vs unadjusted).'
-    )
-
-    if csa_subject is not None:
-        paragraphs.append(describe_csa_adjustment(df_stats, csa_subject))
-
-    text = '## Results\n\n' + '\n\n'.join(paragraphs) + '\n'
-    print(text)
-    fname = os.path.join(out_dir, 'dti_sex_results.md')
-    with open(fname, 'w') as f:
-        f.write(text)
-    print(f'Saved {fname}')
-
-
 def level_bounds(df_stats):
     """(level, first slice, last slice) for the vertebral levels present."""
     g = df_stats.groupby('level')['slice']
@@ -484,6 +365,11 @@ def main():
               f'r = {r:.2f}')
 
     demo = participants[participants['participant_id'].isin(df['participant_id'])]
+    subjects = demo if csa_subject is None else demo.merge(csa_subject[['participant_id', 'csa']], on='participant_id',
+                                                           how='left')
+    fname = os.path.join(args.output_dir, 'dti_sex_subjects.csv')
+    subjects.to_csv(fname, index=False)
+    print(f'Saved {fname}')
     print(f'Vertebral levels: {", ".join(f"C{lvl}" for lvl in args.levels)}; '
           f'PAM50 slices: {df["slice"].min()}-{df["slice"].max()}')
     print('Demographics:')
@@ -499,7 +385,9 @@ def main():
     summary = summarize(df_stats)
     fname = os.path.join(args.output_dir, 'dti_sex_perslice_summary.csv')
     summary.to_csv(fname, index=False)
-    print(f'Saved {fname}\n')
+    print(f'Saved {fname}')
+
+    print()
     print('Sex differences (M − F) per ROI; significant slices = FDR p < 0.05 (within metric x ROI):')
     with pd.option_context('display.width', 200):
         print(summary.round(2).to_string(index=False))
@@ -511,7 +399,9 @@ def main():
             plot_metric(df_stats, metric, args.output_dir, show_effect=False, show_title=args.figure_title)
     print()
 
-    write_results_text(df_stats, demo, args.levels, args.output_dir, csa_subject)
+    # Text outputs (Results text, CSV column descriptions) are written by a separate script, from the saved CSVs
+    from write_dti_sex_report import write_report
+    write_report(args.output_dir)
 
 
 if __name__ == '__main__':
