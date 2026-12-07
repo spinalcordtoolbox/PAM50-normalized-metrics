@@ -30,6 +30,7 @@ Outputs (in --output-dir):
     - dti_sex_perslice_<metric>.png: per ROI, (top) mean +- SD per slice for F and M and (bottom) adjusted
       sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded. With --csa-dir, the
       CSA-adjusted sex effect is overlaid and its FDR-significant slices are marked with dots
+    - dti_sex_perslice_<metric>_no_effect_panel.png (with --no-effect-panel-figures): top row only
     - dti_sex_results.md: paper-like Results section (also printed to the terminal)
 
 Usage:
@@ -88,6 +89,9 @@ def get_parser():
                         help='Optional directory with sub-<id>_T2w_PAM50.csv files (per-slice cord CSA in PAM50 space, '
                              'e.g. spinal_cord/spine-generic_multi-subject). If given, the sex effect is also tested '
                              'with an additional adjustment for the CSA of the same PAM50 slice.')
+    parser.add_argument('--no-effect-panel-figures', action='store_true',
+                        help='Also save the figures without the bottom (sex effect) panel, i.e. only mean ± SD per '
+                             'sex with significant slices shaded, as dti_sex_perslice_<metric>_no_effect_panel.png.')
     parser.add_argument('--min-subjects', type=int, default=20,
                         help='Minimum number of subjects per sex required to test a slice. Default: %(default)s')
     return parser
@@ -358,16 +362,22 @@ def effect_ylim(df_stats, pad=0.05):
     return low - margin, high + margin
 
 
-def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
+def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True):
     """Per-slice figure for one metric. The y-axis is shared across ROIs within each row; the bottom row uses
-    ylim_effect (common across metrics) if given."""
+    ylim_effect (common across metrics) if given. With show_effect=False, only the top row (mean ± SD per sex, with
+    significant slices shaded) is plotted and saved as dti_sex_perslice_<metric>_no_effect_panel.png."""
     df_m = df_stats[df_stats['metric'] == metric]
     bounds = level_bounds(df_m)
-    fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True, sharey='row',
-                             gridspec_kw={'height_ratios': [2, 1]})
+    if show_effect:
+        fig, axes = plt.subplots(2, len(LABELS), figsize=(3.3 * len(LABELS), 6), sharex=True, sharey='row',
+                                 gridspec_kw={'height_ratios': [2, 1]})
+    else:
+        fig, axes = plt.subplots(1, len(LABELS), figsize=(3.3 * len(LABELS), 4), sharex=True, sharey='row',
+                                 squeeze=False)
     for col, label in enumerate(LABELS):
         sub = df_m[df_m['label'] == label].sort_values('slice')
-        ax_top, ax_bot = axes[0, col], axes[1, col]
+        ax_top = axes[0, col]
+        ax_bot = axes[1, col] if show_effect else None
         sig = (sub['adj_p_fdr'] < 0.05).to_numpy()
 
         for sex, color in SEX_COLORS.items():
@@ -375,20 +385,21 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
             mean, sd = sub[f'mean_{sex}'] * scale, sub[f'sd_{sex}'] * scale
             ax_top.plot(sub['slice'], mean, color=color, lw=1.2, label=f'{sex} (n≈{int(sub[f"n_{sex}"].median())})')
             ax_top.fill_between(sub['slice'], mean - sd, mean + sd, color=color, alpha=0.15, lw=0)
-        ax_bot.plot(sub['slice'], sub['adj_sex_effect_percent'], color=EFFECT_COLOR, lw=1.2)
-        ax_bot.fill_between(sub['slice'], sub['adj_ci_low_percent'], sub['adj_ci_high_percent'],
-                            color=EFFECT_COLOR, alpha=0.25, lw=0)
-        has_csa = 'csa_adj_sex_effect_percent' in sub
-        if has_csa:
-            ax_bot.plot(sub['slice'], sub['csa_adj_sex_effect_percent'], color=CSA_EFFECT_COLOR, lw=1.2)
-            ax_bot.fill_between(sub['slice'], sub['csa_adj_ci_low_percent'], sub['csa_adj_ci_high_percent'],
-                                color=CSA_EFFECT_COLOR, alpha=0.15, lw=0)
-            sig_csa = sub[sub['csa_adj_p_fdr'] < 0.05]
-            ax_bot.scatter(sig_csa['slice'], np.full(len(sig_csa), 0.04), transform=ax_bot.get_xaxis_transform(),
-                           color=CSA_EFFECT_COLOR, s=3, zorder=3)
-        ax_bot.axhline(0, color='black', lw=0.6)
+        has_csa = show_effect and 'csa_adj_sex_effect_percent' in sub
+        if show_effect:
+            ax_bot.plot(sub['slice'], sub['adj_sex_effect_percent'], color=EFFECT_COLOR, lw=1.2)
+            ax_bot.fill_between(sub['slice'], sub['adj_ci_low_percent'], sub['adj_ci_high_percent'],
+                                color=EFFECT_COLOR, alpha=0.25, lw=0)
+            if has_csa:
+                ax_bot.plot(sub['slice'], sub['csa_adj_sex_effect_percent'], color=CSA_EFFECT_COLOR, lw=1.2)
+                ax_bot.fill_between(sub['slice'], sub['csa_adj_ci_low_percent'], sub['csa_adj_ci_high_percent'],
+                                    color=CSA_EFFECT_COLOR, alpha=0.15, lw=0)
+                sig_csa = sub[sub['csa_adj_p_fdr'] < 0.05]
+                ax_bot.scatter(sig_csa['slice'], np.full(len(sig_csa), 0.04),
+                               transform=ax_bot.get_xaxis_transform(), color=CSA_EFFECT_COLOR, s=3, zorder=3)
+            ax_bot.axhline(0, color='black', lw=0.6)
 
-        for ax in (ax_top, ax_bot):
+        for ax in [a for a in (ax_top, ax_bot) if a is not None]:
             shade_significant(ax, sub['slice'], sig)
             for level, start, end in bounds:
                 ax.axvline(start - 0.5, color='grey', lw=0.5, ls='--')
@@ -397,10 +408,11 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
                         ha='center', va='bottom', fontsize=8, color='grey')
 
         ax_top.set_title(TEXT_NAMES.get(label, label), fontsize=9, pad=14)
-        ax_bot.set_xlabel('PAM50 slice')
+        (ax_bot if show_effect else ax_top).set_xlabel('PAM50 slice')
         if col == 0:
             ax_top.set_ylabel(f'{metric}{METRIC_UNITS[metric]}\nmean ± SD')
-            ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI')
+            if show_effect:
+                ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI')
             handles, _ = ax_top.get_legend_handles_labels()
             handles.append(Patch(facecolor='gold', alpha=0.3, label='M vs F, FDR p < 0.05\n(adjusted for age, site)'))
             ax_top.legend(handles=handles, fontsize=7, loc='best')
@@ -410,17 +422,23 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None):
                     plt.Line2D([], [], color=CSA_EFFECT_COLOR, marker='o', markersize=2,
                                label='+ CSA (dots: FDR p < 0.05)')], fontsize=6, loc='best')
         ax_top.tick_params(labelsize=7, labelleft=col == 0)
-        ax_bot.tick_params(labelsize=7, labelleft=col == 0)
-    if ylim_effect is not None:
+        if show_effect:
+            ax_bot.tick_params(labelsize=7, labelleft=col == 0)
+    if show_effect and ylim_effect is not None:
         axes[1, 0].set_ylim(ylim_effect)  # shared across the row
     axes[0, 0].invert_xaxis()  # superior (C2) on the left; shared x-axis
-    title = (f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site (green; '
-             f'shaded slices = FDR p < 0.05)')
-    if 'csa_adj_sex_effect_percent' in df_m:
-        title += ' and additionally for cord CSA (purple; dots = FDR p < 0.05)'
+    if show_effect:
+        title = (f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site (green; '
+                 f'shaded slices = FDR p < 0.05)')
+        if 'csa_adj_sex_effect_percent' in df_m:
+            title += ' and additionally for cord CSA (purple; dots = FDR p < 0.05)'
+    else:
+        title = (f'{metric}: females vs males per PAM50 slice (mean ± SD); shaded slices = sex effect adjusted for '
+                 f'age and site, FDR p < 0.05')
     fig.suptitle(title, fontsize=10)
     fig.tight_layout()
-    fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}.png')
+    suffix = '' if show_effect else '_no_effect_panel'
+    fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}{suffix}.png')
     fig.savefig(fname, dpi=200, bbox_inches='tight')
     plt.close(fig)
     print(f'Saved {fname}')
@@ -475,6 +493,8 @@ def main():
 
     for metric in METRICS:
         plot_metric(df_stats, metric, args.output_dir, ylim_effect=effect_ylim(df_stats))
+        if args.no_effect_panel_figures:
+            plot_metric(df_stats, metric, args.output_dir, show_effect=False)
     print()
 
     write_results_text(df_stats, demo, args.levels, args.output_dir, csa_subject)
