@@ -64,6 +64,9 @@ LABELS = ['white matter', 'gray matter', 'dorsal columns', 'lateral funiculi', '
 TEXT_NAMES = {'4,5': 'lateral corticospinal tracts', '12,13': 'spinal lemniscus'}
 SEX_COLORS = {'F': '#d62728', 'M': '#1f77b4'}
 EFFECT_COLOR = '#2ca02c'
+# Figure font sizes
+FONT_SIZES = {'tick': 10, 'axis_label': 12, 'panel_title': 12, 'level': 10, 'legend': 9, 'legend_small': 8,
+              'suptitle': 13}
 CSA_EFFECT_COLOR = '#9467bd'
 SLICE_COL = 'Slice (I->S)'
 VALUE_COL = 'WA()'
@@ -408,25 +411,25 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
                 ax.axvline(start - 0.5, color='grey', lw=0.5, ls='--')
         for level, start, end in bounds:
             ax_top.text((start + end) / 2, 1.01, f'C{level}', transform=ax_top.get_xaxis_transform(),
-                        ha='center', va='bottom', fontsize=8, color='grey')
+                        ha='center', va='bottom', fontsize=FONT_SIZES['level'], color='grey')
 
-        ax_top.set_title(TEXT_NAMES.get(label, label), fontsize=9, pad=14)
-        (ax_bot if show_effect else ax_top).set_xlabel('PAM50 slice')
+        ax_top.set_title(TEXT_NAMES.get(label, label), fontsize=FONT_SIZES['panel_title'], pad=16)
+        (ax_bot if show_effect else ax_top).set_xlabel('PAM50 slice', fontsize=FONT_SIZES['axis_label'])
         if col == 0:
-            ax_top.set_ylabel(f'{metric}{METRIC_UNITS[metric]}\nmean ± SD')
+            ax_top.set_ylabel(f'{metric}{METRIC_UNITS[metric]}\nmean ± SD', fontsize=FONT_SIZES['axis_label'])
             if show_effect:
-                ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI')
+                ax_bot.set_ylabel('M − F [% of F mean]\nadjusted, 95% CI', fontsize=FONT_SIZES['axis_label'])
             handles, _ = ax_top.get_legend_handles_labels()
             handles.append(Patch(facecolor='gold', alpha=0.3, label='M vs F, FDR p < 0.05\n(adjusted for age, site)'))
-            ax_top.legend(handles=handles, fontsize=7, loc='best')
+            ax_top.legend(handles=handles, fontsize=FONT_SIZES['legend'], loc='best')
             if has_csa:
                 ax_bot.legend(handles=[
                     plt.Line2D([], [], color=EFFECT_COLOR, label='adjusted for age, site'),
                     plt.Line2D([], [], color=CSA_EFFECT_COLOR, marker='o', markersize=2,
-                               label='+ CSA (dots: FDR p < 0.05)')], fontsize=6, loc='best')
-        ax_top.tick_params(labelsize=7, labelleft=col == 0)
+                               label='+ CSA (dots: FDR p < 0.05)')], fontsize=FONT_SIZES['legend_small'], loc='best')
+        ax_top.tick_params(labelsize=FONT_SIZES['tick'], labelleft=col == 0)
         if show_effect:
-            ax_bot.tick_params(labelsize=7, labelleft=col == 0)
+            ax_bot.tick_params(labelsize=FONT_SIZES['tick'], labelleft=col == 0)
     if show_effect and ylim_effect is not None:
         axes[1, 0].set_ylim(ylim_effect)  # shared across the row
     axes[0, 0].invert_xaxis()  # superior (C2) on the left; shared x-axis
@@ -439,7 +442,7 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, s
         title = (f'{metric}: females vs males per PAM50 slice (mean ± SD); shaded slices = sex effect adjusted for '
                  f'age and site, FDR p < 0.05')
     if show_title:
-        fig.suptitle(title, fontsize=10)
+        fig.suptitle(title, fontsize=FONT_SIZES['suptitle'])
     fig.tight_layout()
     suffix = '' if show_effect else '_no_effect_panel'
     fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}{suffix}.png')
