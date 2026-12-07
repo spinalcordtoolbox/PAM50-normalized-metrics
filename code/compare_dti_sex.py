@@ -10,6 +10,8 @@ Input:
       sub-<id>_dwi_<metric>_interpolated_to_PAM50.csv); each PAM50 slice belongs to exactly one vertebral level,
       so C2-C5 corresponds to the same set of PAM50 slices in every subject
     - participants.tsv with sex, age and institution (site)
+    - optional (--csa-dir): per-subject spinal cord CSA per PAM50 slice from T2w (spinal_cord/
+      spine-generic_multi-subject/sub-<id>_T2w_PAM50.csv, column MEAN(area)), using the same PAM50 slice indices
 
 Analysis, for each metric x ROI x PAM50 slice within the selected vertebral levels:
     - descriptives per sex (n, mean, SD), M - F difference (absolute and % of F mean) and Cohen's d
@@ -17,13 +19,17 @@ Analysis, for each metric x ROI x PAM50 slice within the selected vertebral leve
     - OLS: value ~ sex + age + C(site) -> sex effect (M - F) adjusted for age and site, with 95% CI and p-value.
       Site is included because subjects were scanned at 43 sites (~5 subjects each) with different sex ratios;
       site is modelled as a fixed effect (fast enough to fit for every slice)
-    - Benjamini-Hochberg FDR correction within each metric x ROI (across slices), separately for both tests
+    - with --csa-dir: OLS value ~ sex + age + C(site) + CSA, with the CSA of the same PAM50 slice, to test whether
+      the sex effect remains after accounting for cord size (females have smaller cords on average, so DTI metrics may
+      be more affected by partial volume)
+    - Benjamini-Hochberg FDR correction within each metric x ROI (across slices), separately for each test
 
 Outputs (in --output-dir):
     - dti_sex_perslice_stats.csv: one row per metric x ROI x slice
     - dti_sex_perslice_summary.csv: per metric x ROI, mean Cohen's d and number/% of FDR-significant slices
     - dti_sex_perslice_<metric>.png: per ROI, (top) mean +- SD per slice for F and M and (bottom) adjusted
-      sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded
+      sex effect (M - F, % of F mean) with 95% CI; FDR-significant slices are shaded. With --csa-dir, the
+      CSA-adjusted sex effect is overlaid and its FDR-significant slices are marked with dots
     - dti_sex_results.md: paper-like Results section (also printed to the terminal)
 
 Usage:
@@ -31,7 +37,8 @@ Usage:
     python code/compare_dti_sex.py \\
         --dti-dir spinal_cord_dwi/spine-generic_multi-subject \\
         --participants spinal_cord/spine-generic_multi-subject/participants.tsv \\
-        --output-dir stats_dti_sex
+        --output-dir stats_dti_sex \\
+        --csa-dir spinal_cord/spine-generic_multi-subject  # optional: also adjust for cord CSA
 """
 
 import argparse
@@ -57,10 +64,13 @@ LABEL_NAMES = {'4,5': 'lateral corticospinal tracts (4,5)', '12,13': 'spinal lem
 TEXT_NAMES = {'4,5': 'lateral corticospinal tracts', '12,13': 'spinal lemniscus'}
 SEX_COLORS = {'F': '#d62728', 'M': '#1f77b4'}
 EFFECT_COLOR = '#2ca02c'
+CSA_EFFECT_COLOR = '#9467bd'
 SLICE_COL = 'Slice (I->S)'
 VALUE_COL = 'WA()'
 FNAME_RE = re.compile(r'(sub-[^_]+)_dwi_([A-Z]+)_interpolated_to_PAM50\.csv$')
 SEX_TERM = 'C(sex, Treatment("F"))[T.M]'
+FORMULA_ADJ = 'value ~ C(sex, Treatment("F")) + age + C(site)'
+FORMULA_CSA_ADJ = FORMULA_ADJ + ' + csa'
 
 
 def get_parser():
@@ -75,6 +85,10 @@ def get_parser():
                         help='Output directory for CSVs and figures. Default: %(default)s')
     parser.add_argument('--levels', nargs='+', type=int, default=[2, 3, 4, 5],
                         help='Vertebral levels to include. Default: %(default)s (C2-C5)')
+    parser.add_argument('--csa-dir', default=None,
+                        help='Optional directory with sub-<id>_T2w_PAM50.csv files (per-slice cord CSA in PAM50 space, '
+                             'e.g. spinal_cord/spine-generic_multi-subject). If given, the sex effect is also tested '
+                             'with an additional adjustment for the CSA of the same PAM50 slice.')
     parser.add_argument('--min-subjects', type=int, default=20,
                         help='Minimum number of subjects per sex required to test a slice. Default: %(default)s')
     return parser
@@ -97,6 +111,20 @@ def load_dti(dti_dir, levels):
     return df.dropna(subset=['value'])
 
 
+def load_csa(csa_dir, levels):
+    """Load per-subject cord CSA per PAM50 slice (selected vertebral levels only)."""
+    frames = []
+    for fname in sorted(glob.glob(os.path.join(csa_dir, 'sub-*_T2w_PAM50.csv'))):
+        df = pd.read_csv(fname, usecols=[SLICE_COL, 'VertLevel', 'MEAN(area)'])
+        df = df[df['VertLevel'].isin(levels)]
+        df['participant_id'] = os.path.basename(fname).split('_')[0]
+        frames.append(df)
+    if not frames:
+        raise FileNotFoundError(f'No sub-*_T2w_PAM50.csv files found in {csa_dir}')
+    df = pd.concat(frames, ignore_index=True).rename(columns={SLICE_COL: 'slice', 'MEAN(area)': 'csa'})
+    return df[['participant_id', 'slice', 'csa']].dropna(subset=['csa'])
+
+
 def load_participants(fname):
     df = pd.read_csv(fname, sep='\t')
     df = df[['participant_id', 'sex', 'age', 'institution']].rename(columns={'institution': 'site'})
@@ -110,15 +138,20 @@ def cohens_d(x_m, x_f):
     return (np.mean(x_m) - np.mean(x_f)) / pooled
 
 
-def fit_adjusted(sub):
-    """OLS value ~ sex + age + C(site); returns the M - F sex effect with 95% CI and p-value."""
-    result = smf.ols('value ~ C(sex, Treatment("F")) + age + C(site)', data=sub).fit()
+def fit_adjusted(sub, formula=FORMULA_ADJ, prefix='adj'):
+    """OLS with the given formula; returns the M - F sex effect with 95% CI and p-value (and the CSA slope if
+    CSA is in the model)."""
+    result = smf.ols(formula, data=sub).fit()
     ci_low, ci_high = result.conf_int().loc[SEX_TERM]
-    return {'adj_sex_effect': result.params[SEX_TERM], 'adj_ci_low': ci_low, 'adj_ci_high': ci_high,
-            'adj_p': result.pvalues[SEX_TERM]}
+    out = {f'{prefix}_sex_effect': result.params[SEX_TERM], f'{prefix}_ci_low': ci_low, f'{prefix}_ci_high': ci_high,
+           f'{prefix}_p': result.pvalues[SEX_TERM]}
+    if 'csa' in result.params:
+        out.update({f'{prefix}_csa_slope': result.params['csa'], f'{prefix}_csa_p': result.pvalues['csa']})
+    return out
 
 
 def compute_perslice_stats(df, min_subjects):
+    use_csa = 'csa' in df.columns
     rows = []
     for (metric, label, sl), sub in df.groupby(['metric', 'Label', 'slice'], sort=False):
         x_f = sub.loc[sub['sex'] == 'F', 'value'].to_numpy()
@@ -134,13 +167,23 @@ def compute_perslice_stats(df, min_subjects):
                'cohens_d': cohens_d(x_m, x_f),
                'mannwhitney_p': stats.mannwhitneyu(x_m, x_f, alternative='two-sided').pvalue}
         row.update(fit_adjusted(sub))
-        for key in ['adj_sex_effect', 'adj_ci_low', 'adj_ci_high']:
-            row[key + '_percent'] = 100 * row[key] / mean_f
+        prefixes = ['adj']
+        if use_csa:
+            sub_csa = sub.dropna(subset=['csa'])
+            row['n_csa'] = len(sub_csa)
+            row.update(fit_adjusted(sub_csa, FORMULA_CSA_ADJ, prefix='csa_adj'))
+            prefixes.append('csa_adj')
+        for prefix in prefixes:
+            for key in ['sex_effect', 'ci_low', 'ci_high']:
+                row[f'{prefix}_{key}_percent'] = 100 * row[f'{prefix}_{key}'] / mean_f
+        if use_csa:
+            # CSA slope as % of the female mean per 10 mm² larger cord
+            row['csa_adj_csa_slope_percent_per10mm2'] = 100 * 10 * row['csa_adj_csa_slope'] / mean_f
         rows.append(row)
     df_stats = pd.DataFrame(rows)
 
     # FDR within each metric x ROI, across slices
-    for col in ['mannwhitney_p', 'adj_p']:
+    for col in ['mannwhitney_p', 'adj_p'] + (['csa_adj_p', 'csa_adj_csa_p'] if use_csa else []):
         df_stats[col + '_fdr'] = df_stats.groupby(['metric', 'label'])[col].transform(
             lambda p: multipletests(p, method='fdr_bh')[1])
     df_stats['label'] = pd.Categorical(df_stats['label'], LABELS, ordered=True)
@@ -160,6 +203,16 @@ def summarize(df_stats):
         'n_sig_slices_mannwhitney': g['mannwhitney_p_fdr'].apply(lambda p: (p < 0.05).sum()),
     }).reset_index()
     summary['percent_sig_slices_adj'] = 100 * summary['n_sig_slices_adj'] / summary['n_slices']
+    if 'csa_adj_p_fdr' in df_stats:
+        summary['mean_csa_adj_sex_effect_percent'] = g['csa_adj_sex_effect_percent'].mean().to_numpy()
+        summary['n_sig_slices_csa_adj'] = g['csa_adj_p_fdr'].apply(lambda p: (p < 0.05).sum()).to_numpy()
+        summary['percent_sig_slices_csa_adj'] = 100 * summary['n_sig_slices_csa_adj'] / summary['n_slices']
+        # CSA slope (CSA-adjusted model): median across slices and % of slices with a significant slope
+        summary['median_csa_slope_percent_per10mm2'] = g['csa_adj_csa_slope_percent_per10mm2'].median().to_numpy()
+        summary['percent_slices_csa_slope_p05'] = g['csa_adj_csa_p'].apply(
+            lambda p: 100 * (p < 0.05).mean()).to_numpy()
+        summary['percent_slices_csa_slope_fdr05'] = g['csa_adj_csa_p_fdr'].apply(
+            lambda p: 100 * (p < 0.05).mean()).to_numpy()
     return summary
 
 
@@ -220,7 +273,35 @@ def describe_metric(df_m, metric):
     return f'**{metric}.** ' + ' '.join(sentences)
 
 
-def write_results_text(df_stats, demo, levels, out_dir):
+def describe_csa_adjustment(df_stats, csa_subject):
+    """Short paragraph: cord CSA by sex and how the sex effect changes after adjusting for CSA."""
+    c = csa_subject.groupby('sex')['csa'].agg(['mean', 'std'])
+    p_csa = stats.mannwhitneyu(csa_subject.loc[csa_subject.sex == 'M', 'csa'],
+                               csa_subject.loc[csa_subject.sex == 'F', 'csa']).pvalue
+    diff = 100 * (c.loc['M', 'mean'] - c.loc['F', 'mean']) / c.loc['F', 'mean']
+    sentences = [
+        f'Cord CSA (mean across the analyzed slices) was larger in males ({c.loc["M", "mean"]:.1f} ± '
+        f'{c.loc["M", "std"]:.1f} vs {c.loc["F", "mean"]:.1f} ± {c.loc["F", "std"]:.1f} mm²; '
+        f'{format_signed(diff)}%, {format_p(p_csa)}). After additionally adjusting for the CSA of each slice, the '
+        f'percentage of significant slices (and mean adjusted male − female difference) changed as follows:'
+    ]
+    lines = []
+    for metric in METRICS:
+        df_m = df_stats[df_stats['metric'] == metric]
+        items = []
+        for label in LABELS:
+            sub = df_m[df_m['label'] == label]
+            before, after = (sub['adj_p_fdr'] < 0.05).mean() * 100, (sub['csa_adj_p_fdr'] < 0.05).mean() * 100
+            if before == 0 and after == 0:
+                continue
+            items.append(f'{TEXT_NAMES.get(label, label)} {before:.0f}% → {after:.0f}% '
+                         f'({format_signed(sub["adj_sex_effect_percent"].mean())}% → '
+                         f'{format_signed(sub["csa_adj_sex_effect_percent"].mean())}%)')
+        lines.append(f'- **{metric}:** ' + ('; '.join(items) if items else 'no significant slices in either model') + '.')
+    return ' '.join(sentences) + '\n\n' + '\n'.join(lines)
+
+
+def write_results_text(df_stats, demo, levels, out_dir, csa_subject=None):
     """Short paper-style Results section, printed and saved as Markdown."""
     n_f, n_m = (demo['sex'] == 'F').sum(), (demo['sex'] == 'M').sum()
     age = demo.groupby('sex')['age'].agg(['mean', 'std'])
@@ -244,6 +325,9 @@ def write_results_text(df_stats, demo, levels, out_dir):
         ', '.join(f'{m} {n_sig.loc[m, "adj_p_fdr"]} vs {n_sig.loc[m, "mannwhitney_p_fdr"]}' for m in METRICS) +
         ' slices across ROIs, adjusted vs unadjusted).'
     )
+
+    if csa_subject is not None:
+        paragraphs.append(describe_csa_adjustment(df_stats, csa_subject))
 
     text = '## Results\n\n' + '\n\n'.join(paragraphs) + '\n'
     print(text)
@@ -284,6 +368,14 @@ def plot_metric(df_stats, metric, out_dir):
         ax_bot.plot(sub['slice'], sub['adj_sex_effect_percent'], color=EFFECT_COLOR, lw=1.2)
         ax_bot.fill_between(sub['slice'], sub['adj_ci_low_percent'], sub['adj_ci_high_percent'],
                             color=EFFECT_COLOR, alpha=0.25, lw=0)
+        has_csa = 'csa_adj_sex_effect_percent' in sub
+        if has_csa:
+            ax_bot.plot(sub['slice'], sub['csa_adj_sex_effect_percent'], color=CSA_EFFECT_COLOR, lw=1.2)
+            ax_bot.fill_between(sub['slice'], sub['csa_adj_ci_low_percent'], sub['csa_adj_ci_high_percent'],
+                                color=CSA_EFFECT_COLOR, alpha=0.15, lw=0)
+            sig_csa = sub[sub['csa_adj_p_fdr'] < 0.05]
+            ax_bot.scatter(sig_csa['slice'], np.full(len(sig_csa), 0.04), transform=ax_bot.get_xaxis_transform(),
+                           color=CSA_EFFECT_COLOR, s=3, zorder=3)
         ax_bot.axhline(0, color='black', lw=0.6)
 
         for ax in (ax_top, ax_bot):
@@ -302,11 +394,19 @@ def plot_metric(df_stats, metric, out_dir):
             handles, _ = ax_top.get_legend_handles_labels()
             handles.append(Patch(facecolor='gold', alpha=0.3, label='M vs F, FDR p < 0.05\n(adjusted for age, site)'))
             ax_top.legend(handles=handles, fontsize=7, loc='best')
+            if has_csa:
+                ax_bot.legend(handles=[
+                    plt.Line2D([], [], color=EFFECT_COLOR, label='adjusted for age, site'),
+                    plt.Line2D([], [], color=CSA_EFFECT_COLOR, marker='o', markersize=2,
+                               label='+ CSA (dots: FDR p < 0.05)')], fontsize=6, loc='best')
         ax_top.tick_params(labelsize=7)
         ax_bot.tick_params(labelsize=7)
     axes[0, 0].invert_xaxis()  # superior (C2) on the left; shared x-axis
-    fig.suptitle(f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site; '
-                 f'shaded slices = FDR p < 0.05', fontsize=10)
+    title = (f'{metric}: females vs males per PAM50 slice. Bottom: sex effect adjusted for age and site (green; '
+             f'shaded slices = FDR p < 0.05)')
+    if 'csa_adj_sex_effect_percent' in df_m:
+        title += ' and additionally for cord CSA (purple; dots = FDR p < 0.05)'
+    fig.suptitle(title, fontsize=10)
     fig.tight_layout()
     fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}.png')
     fig.savefig(fname, dpi=200, bbox_inches='tight')
@@ -324,6 +424,20 @@ def main():
     if missing:
         print(f'WARNING: {len(missing)} subjects without sex/age in participants.tsv are excluded: {missing}')
     df = df.merge(participants, on='participant_id', how='inner')
+
+    csa_subject = None
+    if args.csa_dir:
+        csa = load_csa(args.csa_dir, args.levels)
+        df = df.merge(csa, on=['participant_id', 'slice'], how='left')
+        n_missing = df.loc[df['csa'].isna(), 'participant_id'].nunique()
+        if n_missing:
+            print(f'WARNING: {n_missing} subjects have no CSA for some slices; those slices are excluded from the '
+                  f'CSA-adjusted model only')
+        csa_subject = (csa[csa['participant_id'].isin(df['participant_id'])].groupby('participant_id')['csa'].mean()
+                       .rename('csa').reset_index().merge(participants, on='participant_id'))
+        r = np.corrcoef(csa_subject['csa'], (csa_subject['sex'] == 'M').astype(float))[0, 1]
+        print(f'CSA loaded for {csa_subject.shape[0]} subjects; correlation between sex (M = 1) and mean CSA: '
+              f'r = {r:.2f}')
 
     demo = participants[participants['participant_id'].isin(df['participant_id'])]
     print(f'Vertebral levels: {", ".join(f"C{lvl}" for lvl in args.levels)}; '
@@ -351,7 +465,7 @@ def main():
         plot_metric(df_stats, metric, args.output_dir)
     print()
 
-    write_results_text(df_stats, demo, args.levels, args.output_dir)
+    write_results_text(df_stats, demo, args.levels, args.output_dir, csa_subject)
 
 
 if __name__ == '__main__':
