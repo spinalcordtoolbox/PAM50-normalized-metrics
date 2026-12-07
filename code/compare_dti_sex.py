@@ -89,6 +89,9 @@ def get_parser():
                         help='Optional directory with sub-<id>_T2w_PAM50.csv files (per-slice cord CSA in PAM50 space, '
                              'e.g. spinal_cord/spine-generic_multi-subject). If given, the sex effect is also tested '
                              'with an additional adjustment for the CSA of the same PAM50 slice.')
+    parser.add_argument('--figure-title', action='store_true',
+                        help='Add a title (metric and what the shading, lines and dots show) to the figures. By '
+                             'default, figures have no title; the legends explain the shading, lines and dots.')
     parser.add_argument('--no-effect-panel-figures', action='store_true',
                         help='Also save the figures without the bottom (sex effect) panel, i.e. only mean ± SD per '
                              'sex with significant slices shaded, as dti_sex_perslice_<metric>_no_effect_panel.png.')
@@ -362,7 +365,7 @@ def effect_ylim(df_stats, pad=0.05):
     return low - margin, high + margin
 
 
-def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True):
+def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True, show_title=False):
     """Per-slice figure for one metric. The y-axis is shared across ROIs within each row; the bottom row uses
     ylim_effect (common across metrics) if given. With show_effect=False, only the top row (mean ± SD per sex, with
     significant slices shaded) is plotted and saved as dti_sex_perslice_<metric>_no_effect_panel.png."""
@@ -435,7 +438,8 @@ def plot_metric(df_stats, metric, out_dir, ylim_effect=None, show_effect=True):
     else:
         title = (f'{metric}: females vs males per PAM50 slice (mean ± SD); shaded slices = sex effect adjusted for '
                  f'age and site, FDR p < 0.05')
-    fig.suptitle(title, fontsize=10)
+    if show_title:
+        fig.suptitle(title, fontsize=10)
     fig.tight_layout()
     suffix = '' if show_effect else '_no_effect_panel'
     fname = os.path.join(out_dir, f'dti_sex_perslice_{metric}{suffix}.png')
@@ -492,9 +496,9 @@ def main():
     print()
 
     for metric in METRICS:
-        plot_metric(df_stats, metric, args.output_dir, ylim_effect=effect_ylim(df_stats))
+        plot_metric(df_stats, metric, args.output_dir, ylim_effect=effect_ylim(df_stats), show_title=args.figure_title)
         if args.no_effect_panel_figures:
-            plot_metric(df_stats, metric, args.output_dir, show_effect=False)
+            plot_metric(df_stats, metric, args.output_dir, show_effect=False, show_title=args.figure_title)
     print()
 
     write_results_text(df_stats, demo, args.levels, args.output_dir, csa_subject)
