@@ -355,6 +355,25 @@ sct_qc \
   -p sct_label_vertebrae \
   -qc ${PATH_QC} -qc-subject "PAM50_levels_DWI_to_T2w"
 
+# ----------
+# Atlas masked by the eroded cord segmentation (native DWI space)
+# ----------
+# Restrict all atlas ROIs to the cord interior to avoid partial volume with CSF at the cord edge.
+# Done after registration: PAM50 is registered with the uneroded cord segmentation (above); only the atlas used for
+# metric extraction is masked.
+# Context: https://github.com/spinalcordtoolbox/spinalcordtoolbox/issues/5337
+# Erode the DWI cord segmentation by 1 voxel in-plane on each axial slice.
+sct_maths -i ${file_dwi_seg}.nii.gz -erode 1 -shape disk -dim 2 -o ${file_dwi_seg}_erode1.nii.gz
+sct_qc -i ${file_dwi_mean}.nii.gz -s ${file_dwi_seg}_erode1.nii.gz -p sct_deepseg_sc -qc ${PATH_QC} -qc-subject ${SUBJECT}
+# Multiply each warped atlas label by the eroded cord segmentation. Keeping the folder structure allows using
+# the same -l/-combine calls (and label names in the output CSVs) as with the original atlas.
+atlas_erode1="label_${file_dwi}/atlas_erode1"
+mkdir -p ${atlas_erode1}
+cp label_${file_dwi}/atlas/info_label.txt ${atlas_erode1}/
+for file_atlas in label_${file_dwi}/atlas/PAM50_atlas_*.nii.gz; do
+  sct_maths -i ${file_atlas} -mul ${file_dwi_seg}_erode1.nii.gz -o ${atlas_erode1}/$(basename ${file_atlas})
+done
+
 dti_metrics=(FA MD RD AD)
 
 # =================================
@@ -443,6 +462,7 @@ done
 mkdir -p ${PATH_RESULTS}/dwi_interpolation_to_PAM50_map
 mkdir -p ${PATH_RESULTS}/dwi_interpolation_to_PAM50_ml
 mkdir -p ${PATH_RESULTS}/dwi_interpolation_to_PAM50_wa
+mkdir -p ${PATH_RESULTS}/dwi_interpolation_to_PAM50_wa_erode1
 
 for dti_metric in "${dti_metrics[@]}"; do
   # -method map (maximum a posteriori)
@@ -498,6 +518,24 @@ for dti_metric in "${dti_metrics[@]}"; do
       -o "${file_out_wa}" \
       -append 1
   done
+
+  # -method wa within the atlas masked by the eroded cord segmentation (avoids CSF partial volume at the cord edge, see above)
+  file_out_erode="${PATH_RESULTS}/dwi_interpolation_to_PAM50_wa_erode1/${file}_dwi_${dti_metric}_interpolated_to_PAM50.csv"
+  echo "👉 Extracting ${dti_metric} metrics with -normalize-PAM50 -method wa within the eroded cord..."
+  rm -f "${file_out_erode}"
+  for tract in "${tracts[@]}"; do
+    sct_extract_metric \
+      -i ${file_dwi}_${dti_metric}.nii.gz \
+      -f ${atlas_erode1} \
+      -l ${tract} \
+      -combine 1 \
+      -method wa \
+      -vertfile label_${file_dwi}/template/PAM50_levels.nii.gz \
+      -perslice 1 \
+      -normalize-PAM50 1 \
+      -o "${file_out_erode}" \
+      -append 1
+  done
 done
 
 # =================================
@@ -506,6 +544,7 @@ done
 mkdir -p ${PATH_RESULTS}/dwi_native_perslice_map
 mkdir -p ${PATH_RESULTS}/dwi_native_perslice_ml
 mkdir -p ${PATH_RESULTS}/dwi_native_perslice_wa
+mkdir -p ${PATH_RESULTS}/dwi_native_perslice_wa_erode1
 
 for dti_metric in "${dti_metrics[@]}"; do
   # -method map (maximum a posteriori)
@@ -556,6 +595,23 @@ for dti_metric in "${dti_metrics[@]}"; do
       -method wa \
       -perslice 1 \
       -o "${file_out_wa}" \
+      -append 1
+  done
+
+  # -method wa within the atlas masked by the eroded cord segmentation (see above)
+  file_out_erode="${PATH_RESULTS}/dwi_native_perslice_wa_erode1/${file}_dwi_${dti_metric}_native_perslice.csv"
+  echo "👉 Extracting ${dti_metric} metrics in native space -method wa within the eroded cord..."
+  rm -f "${file_out_erode}"
+  for tract in "${tracts[@]}"; do
+    sct_extract_metric \
+      -i ${file_dwi}_${dti_metric}.nii.gz \
+      -f ${atlas_erode1} \
+      -vertfile label_${file_dwi}/template/PAM50_levels.nii.gz \
+      -l ${tract} \
+      -combine 1 \
+      -method wa \
+      -perslice 1 \
+      -o "${file_out_erode}" \
       -append 1
   done
 done
